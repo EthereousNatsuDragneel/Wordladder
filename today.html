@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<script data-goatcounter="https://ethereousnatsudragneel.goatcounter.com/count"
+        async src="//gc.zgo.at/count.js"></script>
+<meta charset="UTF-8">
+<title>Wordladder – Today's Challenge</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+<h1>Wordladder – Today's Challenge</h1>
+
+<p>
+  One puzzle per day. Everyone gets the same start and target words.
+  Climb from the start word to the target word by changing one letter at a time.
+  Every step must be a real five-letter word. Take as many steps as you need.
+</p>
+
+<p id="puzzle"></p>
+
+<div id="streak"></div>
+
+<div id="history" aria-live="polite"></div>
+
+<div id="status" style="margin-top:1rem;"></div>
+<p id="afterGame" style="margin-top:1.5rem;"></p>
+
+<label for="guessInput">Enter your next word:</label><br>
+<input id="guessInput" type="text" maxlength="5" aria-label="Enter a 5 letter word">
+<button id="submitBtn">Enter</button><br>
+
+<p>
+If you enjoy the game and would like to support its development and similar projects, you can do so <a href="https://ko-fi.com/msingh9901">here</a>.
+</p>
+
+<script>
+(() => {
+  const USE_MOCK_DATE = false;
+  function getNow() {
+    return USE_MOCK_DATE
+      ? new Date("2026-01-21T12:00:00")
+      : new Date();
+  }
+
+  // Shortest ladder for the daily puzzle, in steps (one letter change each).
+  const MIN_STEPS = 3;
+  const MAX_STEPS = 6;
+
+  let words = [];
+  let safeWords = [];
+  let safeSet = new Set();
+  let buckets = new Map();
+  let startWord = "";
+  let targetWord = "";
+  let currentWord = "";
+  let shortestPath = [];
+  let steps = 0;
+  let gameOver = false;
+
+  const guessInput = document.getElementById("guessInput");
+  const submitBtn = document.getElementById("submitBtn");
+  const statusDiv = document.getElementById("status");
+  const streakDiv = document.getElementById("streak");
+  const afterGame = document.getElementById("afterGame");
+  const historyDiv = document.getElementById("history");
+  const puzzleP = document.getElementById("puzzle");
+
+  const today = getTodayString();
+  const todayResultKey = "wordladder-daily-result-" + today;
+  const todayStateKey  = "wordladder-daily-state-" + today;
+  const streakKey = "wordladder-streak";
+
+  const bannedPatterns = [
+    /cunt/i, /clit/i, /orgasm/i, /fuck/i, /shit/i,
+    /bitch/i, /whore/i, /slut/i, /nigger/i,
+    /faggot/i, /rape/i, /cock/i, /dick/i,
+    /pussy/i, /asshole/i
+  ];
+
+  fetch("words.txt")
+    .then(r => r.text())
+    .then(text => {
+      words = text.split(/\r?\n/).map(w => w.trim().toLowerCase()).filter(w => w.length === 5);
+      safeWords = [...new Set(words.filter(w => !bannedPatterns.some(rx => rx.test(w))))];
+      if (!safeWords.length) safeWords = [...new Set(words)];
+      safeSet = new Set(safeWords);
+      buildGraph();
+      initDailyGame();
+    });
+
+  function initDailyGame() {
+    enforceStreakDecay();
+
+    const puzzle = pickDailyPuzzle();
+    startWord = puzzle.start;
+    targetWord = puzzle.target;
+    currentWord = startWord;
+    shortestPath = findShortestPath(startWord, targetWord);
+
+    puzzleP.textContent = "Start word: " + startWord + ". Target word: " + targetWord + ".";
+    updateStreakDisplay();
+
+    const finalResult = localStorage.getItem(todayResultKey);
+    if (finalResult) {
+      const saved = JSON.parse(finalResult);
+      endGameDisplay(saved.steps, true);
+      return;
+    }
+
+    const savedState = localStorage.getItem(todayStateKey);
+    if (savedState) {
+      restoreState(JSON.parse(savedState));
+      return;
+    }
+
+    statusDiv.textContent =
+      "Today's ladder loaded. Current word: " + currentWord + ". Target word: " + targetWord + ".";
+  }
+
+  function enforceStreakDecay() {
+    const data = JSON.parse(localStorage.getItem(streakKey) || "{}");
+
+    if (
+      data.count > 0 &&
+      data.lastWinDate !== getYesterdayString() &&
+      data.lastWinDate !== today
+    ) {
+      localStorage.setItem(
+        streakKey,
+        JSON.stringify({ count: 0, lastWinDate: null })
+      );
+      alert("Sadly, your streak has been broken.");
+    }
+  }
+
+  function stringToSeed(str) {
+    let h = 2166136261;
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+  }
+
+  function mulberry32(seed) {
+    return function () {
+      let t = seed += 0x6D2B79F5;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  // ---------- Word graph: two words are linked if they differ by exactly one letter ----------
+
+  function bucketKey(word, i) {
+    return word.slice(0, i) + "_" + word.slice(i + 1);
+  }
+
+  function buildGraph() {
+    buckets = new Map();
+    for (const w of safeWords) {
+      for (let i = 0; i < 5; i++) {
+        const key = bucketKey(w, i);
+        if (!buckets.has(key)) buckets.set(key, []);
+        buckets.get(key).push(w);
+      }
+    }
+  }
+
+  function neighbors(word) {
+    const out = [];
+    for (let i = 0; i < 5; i++) {
+      for (const n of buckets.get(bucketKey(word, i)) || []) {
+        if (n !== word) out.push(n);
+      }
+    }
+    return out;
+  }
+
+  // Breadth-first search from one word: distance and previous word for everything reachable.
+  function bfs(from) {
+    const dist = new Map([[from, 0]]);
+    const prev = new Map([[from, null]]);
+    const queue = [from];
+    for (let head = 0; head < queue.length; head++) {
+      const w = queue[head];
+      for (const n of neighbors(w)) {
+        if (!dist.has(n)) {
+          dist.set(n, dist.get(w) + 1);
+          prev.set(n, w);
+          queue.push(n);
+        }
+      }
+    }
+    return { dist, prev };
+  }
+
+  function findShortestPath(from, to) {
+    const { prev } = bfs(from);
+    if (!prev.has(to)) return [];
+    const path = [];
+    for (let w = to; w !== null; w = prev.get(w)) path.push(w);
+    return path.reverse();
+  }
+
+  // Same start and target for everyone today, always with a ladder between them.
+  function pickDailyPuzzle() {
+    const rand = mulberry32(stringToSeed("wordladder-" + today));
+
+    for (let tries = 0; tries < 200; tries++) {
+      const start = safeWords[Math.floor(rand() * safeWords.length)];
+      const { dist } = bfs(start);
+      const want = MIN_STEPS + Math.floor(rand() * (MAX_STEPS - MIN_STEPS + 1));
+
+      let candidates = [];
+      for (const [w, d] of dist) if (d === want) candidates.push(w);
+      if (!candidates.length) {
+        for (const [w, d] of dist) if (d >= MIN_STEPS && d <= MAX_STEPS) candidates.push(w);
+      }
+
+      if (candidates.length) {
+        return { start, target: candidates[Math.floor(rand() * candidates.length)] };
+      }
+    }
+
+    // Fallback for very small word lists: any reachable pair.
+    for (const start of safeWords) {
+      const { dist } = bfs(start);
+      for (const [w, d] of dist) if (d >= 1) return { start, target: w };
+    }
+    return { start: safeWords[0], target: safeWords[0] };
+  }
+
+  function getTodayString() {
+    const d = getNow();
+    return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
+  }
+
+  function stepsText(n) {
+    return n + (n === 1 ? " step" : " steps");
+  }
+
+  function submitGuess() {
+    if (gameOver) return;
+
+    const guess = guessInput.value.toLowerCase().trim();
+
+    if (guess.length !== 5 || !safeSet.has(guess)) {
+      alert("please enter a valid 5-letter word");
+      return;
+    }
+
+    if (guess === currentWord) {
+      alert("that is already your current word, " + currentWord);
+      return;
+    }
+
+    const diffs = [];
+    for (let i = 0; i < 5; i++) {
+      if (guess[i] !== currentWord[i]) diffs.push(i);
+    }
+
+    if (diffs.length !== 1) {
+      alert("Change exactly one letter of your current word, " + currentWord + ". " +
+        guess + " changes " + diffs.length + " letters.");
+      return;
+    }
+
+    const pos = diffs[0];
+    const fromLetter = currentWord[pos];
+
+    steps++;
+    currentWord = guess;
+
+    if (guess === targetWord) {
+      renderStep(guess, pos, fromLetter, " " + winSummary(steps));
+      return handleWin();
+    }
+
+    renderStep(guess, pos, fromLetter, "");
+    saveState();
+
+    statusDiv.textContent =
+      "Current word: " + currentWord + ". Target word: " + targetWord + ". Steps taken: " + steps + ".";
+    guessInput.value = "";
+    guessInput.focus();
+  }
+
+  function renderStep(word, pos, fromLetter, extra) {
+    const header = document.createElement("h2");
+    header.id = "attempt" + steps;
+    header.textContent = "Step " + steps + ": " + word;
+
+    const feedback = document.createElement("p");
+    feedback.id = "attempt" + steps + "feedback";
+    feedback.textContent =
+      "Changed letter " + (pos + 1) + " from " + fromLetter + " to " + word[pos] + "." + extra;
+
+    historyDiv.appendChild(header);
+    historyDiv.appendChild(feedback);
+  }
+
+  function shortestText() {
+    if (!shortestPath.length) return "";
+    const n = shortestPath.length - 1;
+    return "The shortest ladder takes " + stepsText(n) + ": " + shortestPath.join(", ") + ".";
+  }
+
+  function winSummary(taken) {
+    const best = shortestPath.length - 1;
+    let msg = "You reached " + targetWord + " in " + stepsText(taken) + "! " + shortestText();
+    if (shortestPath.length && taken === best) msg += " You matched the shortest ladder!";
+    return msg;
+  }
+
+  function saveState() {
+    localStorage.setItem(todayStateKey, JSON.stringify({
+      currentWord,
+      steps,
+      historyHTML: historyDiv.innerHTML,
+      gameOver
+    }));
+  }
+
+  function restoreState(state) {
+    currentWord = state.currentWord || startWord;
+    steps = state.steps || 0;
+    // Restore quietly so the whole history is not read out on page load.
+    historyDiv.setAttribute("aria-live", "off");
+    historyDiv.innerHTML = state.historyHTML;
+    setTimeout(() => historyDiv.setAttribute("aria-live", "polite"), 0);
+    gameOver = state.gameOver;
+    statusDiv.textContent =
+      "Welcome back. Current word: " + currentWord + ". Target word: " + targetWord +
+      ". Steps taken: " + steps + ".";
+  }
+
+  function handleWin() {
+    saveDailyResult(steps);
+    updateStreak(true);
+    cleanupState();
+    endGameDisplay(steps);
+  }
+
+  function saveDailyResult(stepsTaken) {
+    localStorage.setItem(todayResultKey, JSON.stringify({ result: "win", steps: stepsTaken }));
+  }
+
+  function cleanupState() {
+    localStorage.removeItem(todayStateKey);
+  }
+
+  function updateStreak(won) {
+    let data = JSON.parse(localStorage.getItem(streakKey) || "{}");
+
+    if (!won) {
+      data = { count: 0, lastWinDate: null };
+    } else {
+      data.count =
+        data.lastWinDate === getYesterdayString()
+          ? (data.count || 0) + 1
+          : 1;
+      data.lastWinDate = today;
+    }
+
+    localStorage.setItem(streakKey, JSON.stringify(data));
+    updateStreakDisplay();
+  }
+
+  function getYesterdayString() {
+    const d = getNow();
+    d.setDate(d.getDate() - 1);
+    return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
+  }
+
+  function updateStreakDisplay() {
+    const data = JSON.parse(localStorage.getItem(streakKey) || "{}");
+    streakDiv.textContent =
+      data.count ? `Current streak: ${data.count}` : "No active streak.";
+  }
+
+  function endGameDisplay(stepsTaken, alreadyPlayed = false) {
+    gameOver = true;
+    guessInput.disabled = true;
+    submitBtn.disabled = true;
+
+    statusDiv.textContent = alreadyPlayed
+      ? "You already finished today's ladder" +
+        (typeof stepsTaken === "number" ? " in " + stepsText(stepsTaken) : "") + ". " + shortestText()
+      : "Congratulations! " + winSummary(stepsTaken);
+
+    afterGame.innerHTML =
+      `Want more? <a href="game.html">Play unlimited mode</a>.`;
+  }
+
+  submitBtn.addEventListener("click", submitGuess);
+  guessInput.addEventListener("keydown", e => e.key === "Enter" && submitGuess());
+})();
+</script>
+
+</body>
+</html>

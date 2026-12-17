@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<script data-goatcounter="https://ethereousnatsudragneel.goatcounter.com/count"
+        async src="//gc.zgo.at/count.js"></script>
+<meta charset="UTF-8">
+<title>Wordladder – Custom Challenge</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="styles.css">
+<script>
+  // Decide the mode before the body renders:
+  // URL ending in ".html" -> create mode (only the puzzle generator).
+  // Anything else (e.g. custom.html?word=...) -> play mode (only the word box).
+  window.CUSTOM_CREATE_MODE = location.href.endsWith(".html");
+  document.write(
+    "<style>" +
+    (window.CUSTOM_CREATE_MODE ? "#gameSection" : "#createSection") +
+    "{display:none !important;}</style>"
+  );
+</script>
+</head>
+<body>
+
+<h1>Wordladder – Custom Challenge</h1>
+
+<!-- -------- CREATE MODE -------- -->
+<div id="createSection">
+  <p>Create a custom Wordladder puzzle. Pick a five-letter start word and a five-letter target word for other players to climb between.</p>
+
+  <label for="customWord">Enter the start word:</label><br>
+  <input id="customWord" type="text" maxlength="5">
+  <br>
+  <label for="targetWord">Enter the target word:</label><br>
+  <input id="targetWord" type="text" maxlength="5">
+  <br>
+  <button id="generateBtn">Generate</button>
+
+  <div id="createStatus"></div>
+
+  <div id="urlBox" style="display:none;">
+    <p>Share this link:</p>
+    <div id="generatedUrl"></div>
+    <button id="copyBtn">Copy URL</button>
+  </div>
+</div>
+
+<!-- -------- GAME MODE -------- -->
+<div id="gameSection">
+  <p id="instructions">
+    Climb from the start word to the target word by changing one letter at a time.
+    Every step must be a real five-letter word. Take as many steps as you need.
+  </p>
+
+  <p id="puzzle"></p>
+
+  <div id="history" aria-live="polite"></div>
+
+  <div id="status" style="margin-top:1rem;"></div>
+
+  <label for="guessInput">Enter your next word:</label><br>
+  <input id="guessInput" type="text" maxlength="5">
+  <button id="submitBtn">Enter</button>
+</div><br>
+
+<p>
+If you enjoy the game and would like to support its development and similar projects, you can do so <a href="https://ko-fi.com/msingh9901">here</a>.
+</p>
+
+<script>
+(() => {
+  let words = [];
+  let safeWords = [];
+  let safeSet = new Set();
+  let buckets = new Map();
+  let startWord = "";
+  let targetWord = "";
+  let currentWord = "";
+  let shortestPath = [];
+  let steps = 0;
+  let gameOver = false;
+
+  const params = new URLSearchParams(window.location.search);
+  const encodedWord = params.get("word");
+
+  const createSection = document.getElementById("createSection");
+  const gameSection = document.getElementById("gameSection");
+
+  const customWordInput = document.getElementById("customWord");
+  const targetWordInput = document.getElementById("targetWord");
+  const generateBtn = document.getElementById("generateBtn");
+  const createStatus = document.getElementById("createStatus");
+  const urlBox = document.getElementById("urlBox");
+  const generatedUrl = document.getElementById("generatedUrl");
+  const copyBtn = document.getElementById("copyBtn");
+
+  const guessInput = document.getElementById("guessInput");
+  const submitBtn = document.getElementById("submitBtn");
+  const statusDiv = document.getElementById("status");
+  const historyDiv = document.getElementById("history");
+  const puzzleP = document.getElementById("puzzle");
+
+  // Show only the create section when the URL ends in ".html", otherwise only the game section.
+  if (!window.CUSTOM_CREATE_MODE) {
+    createSection.style.display = "none";
+    gameSection.style.display = "block";
+  } else {
+    createSection.style.display = "block";
+    gameSection.style.display = "none";
+  }
+
+  const bannedPatterns = [
+    /cunt/i, /fagot/i, /clit/i, /orgasm/i, /frick/i,
+    /fuck/i, /shit/i, /bitch/i, /whore/i, /slut/i,
+    /nigger/i, /faggot/i, /rape/i, /cock/i,
+    /dick/i, /pussy/i, /asshole/i
+  ];
+
+  fetch("words.txt")
+    .then(res => res.text())
+    .then(text => {
+      words = text.split(/\r?\n/).map(w => w.trim().toLowerCase()).filter(w => w.length === 5);
+      safeWords = [...new Set(words.filter(w => !bannedPatterns.some(rx => rx.test(w))))];
+      if (!safeWords.length) safeWords = [...new Set(words)];
+      safeSet = new Set(safeWords);
+      buildGraph();
+      if (!window.CUSTOM_CREATE_MODE) {
+        if (encodedWord) startGameFromUrl(encodedWord);
+        else document.body.innerHTML = "<p>Invalid or corrupted puzzle link.</p>";
+      }
+    });
+
+  // The link stores both words together (start + target, 10 letters).
+  function encodeWord(word) {
+    return btoa(word);
+  }
+
+  function decodeWord(encoded) {
+    try { return atob(encoded); }
+    catch { return null; }
+  }
+
+  // ---------- Word graph: two words are linked if they differ by exactly one letter ----------
+
+  function bucketKey(word, i) {
+    return word.slice(0, i) + "_" + word.slice(i + 1);
+  }
+
+  function buildGraph() {
+    buckets = new Map();
+    for (const w of safeWords) {
+      for (let i = 0; i < 5; i++) {
+        const key = bucketKey(w, i);
+        if (!buckets.has(key)) buckets.set(key, []);
+        buckets.get(key).push(w);
+      }
+    }
+  }
+
+  function neighbors(word) {
+    const out = [];
+    for (let i = 0; i < 5; i++) {
+      for (const n of buckets.get(bucketKey(word, i)) || []) {
+        if (n !== word) out.push(n);
+      }
+    }
+    return out;
+  }
+
+  function findShortestPath(from, to) {
+    const prev = new Map([[from, null]]);
+    const queue = [from];
+    for (let head = 0; head < queue.length; head++) {
+      const w = queue[head];
+      if (w === to) break;
+      for (const n of neighbors(w)) {
+        if (!prev.has(n)) {
+          prev.set(n, w);
+          queue.push(n);
+        }
+      }
+    }
+    if (!prev.has(to)) return [];
+    const path = [];
+    for (let w = to; w !== null; w = prev.get(w)) path.push(w);
+    return path.reverse();
+  }
+
+  function stepsText(n) {
+    return n + (n === 1 ? " step" : " steps");
+  }
+
+  function genCustom() {
+    const start = customWordInput.value.toLowerCase().trim();
+    const target = targetWordInput.value.toLowerCase().trim();
+
+    if (start.length !== 5 || target.length !== 5) {
+      alert("Both words must be exactly 5 letters.");
+      return;
+    }
+
+    if (!safeSet.has(start) || !safeSet.has(target)) {
+      alert("Both words must be valid words in English.");
+      return;
+    }
+
+    if (start === target) {
+      alert("The start and target words must be different.");
+      return;
+    }
+
+    const path = findShortestPath(start, target);
+    if (!path.length) {
+      alert("There is no word ladder between " + start + " and " + target + ". Try a different pair.");
+      return;
+    }
+
+    const url =
+      location.origin +
+      location.pathname +
+      "?word=" +
+      encodeURIComponent(encodeWord(start + target));
+
+    generatedUrl.textContent = url;
+    urlBox.style.display = "block";
+    createStatus.textContent =
+      "Custom puzzle created. The shortest ladder takes " + stepsText(path.length - 1) + ".";
+  }
+
+  generateBtn.addEventListener("click", genCustom);
+  customWordInput.addEventListener("keydown", e => {
+    if (e.key === "Enter") genCustom();
+  });
+  targetWordInput.addEventListener("keydown", e => {
+    if (e.key === "Enter") genCustom();
+  });
+
+  copyBtn.addEventListener("click", () => {
+    navigator.clipboard.writeText(generatedUrl.textContent);
+    alert("URL copied to clipboard.");
+  });
+
+  function startGameFromUrl(encoded) {
+    const decoded = decodeWord(encoded);
+
+    if (!decoded || decoded.length !== 10) {
+      document.body.innerHTML = "<p>Invalid or corrupted puzzle link.</p>";
+      return;
+    }
+
+    const start = decoded.slice(0, 5);
+    const target = decoded.slice(5);
+
+    if (!safeSet.has(start) || !safeSet.has(target) || start === target) {
+      document.body.innerHTML = "<p>Invalid or corrupted puzzle link.</p>";
+      return;
+    }
+
+    shortestPath = findShortestPath(start, target);
+    if (!shortestPath.length) {
+      document.body.innerHTML = "<p>Invalid or corrupted puzzle link.</p>";
+      return;
+    }
+
+    startWord = start;
+    targetWord = target;
+    currentWord = startWord;
+    createSection.style.display = "none";
+    gameSection.style.display = "block";
+
+    puzzleP.textContent = "Start word: " + startWord + ". Target word: " + targetWord + ".";
+    statusDiv.textContent =
+      "Custom puzzle loaded. Current word: " + currentWord + ". Target word: " + targetWord + ".";
+  }
+
+  function submitGuess() {
+    if (gameOver) return;
+
+    const guess = guessInput.value.toLowerCase().trim();
+
+    if (guess.length !== 5 || !safeSet.has(guess)) {
+      alert("Please enter a valid 5-letter word.");
+      return;
+    }
+
+    if (guess === currentWord) {
+      alert("That is already your current word, " + currentWord + ".");
+      return;
+    }
+
+    const diffs = [];
+    for (let i = 0; i < 5; i++) {
+      if (guess[i] !== currentWord[i]) diffs.push(i);
+    }
+
+    if (diffs.length !== 1) {
+      alert("Change exactly one letter of your current word, " + currentWord + ". " +
+        guess + " changes " + diffs.length + " letters.");
+      return;
+    }
+
+    const pos = diffs[0];
+    const fromLetter = currentWord[pos];
+
+    steps++;
+    currentWord = guess;
+
+    if (guess === targetWord) {
+      const summary = winSummary(steps);
+      renderStep(guess, pos, fromLetter, " " + summary);
+      statusDiv.textContent = "Congratulations! " + summary;
+      endGame();
+      return;
+    }
+
+    renderStep(guess, pos, fromLetter, "");
+
+    statusDiv.textContent =
+      "Current word: " + currentWord + ". Target word: " + targetWord + ". Steps taken: " + steps + ".";
+    guessInput.value = "";
+    guessInput.focus();
+  }
+
+  function renderStep(word, pos, fromLetter, extra) {
+    const header = document.createElement("h2");
+    header.id = "attempt" + steps;
+    header.textContent = "Step " + steps + ": " + word;
+
+    const feedback = document.createElement("p");
+    feedback.id = "attempt" + steps + "feedback";
+    feedback.textContent =
+      "Changed letter " + (pos + 1) + " from " + fromLetter + " to " + word[pos] + "." + extra;
+
+    historyDiv.appendChild(header);
+    historyDiv.appendChild(feedback);
+  }
+
+  function winSummary(taken) {
+    const best = shortestPath.length - 1;
+    let msg = "You reached " + targetWord + " in " + stepsText(taken) + "!" +
+      " The shortest ladder takes " + stepsText(best) + ": " + shortestPath.join(", ") + ".";
+    if (taken === best) msg += " You matched the shortest ladder!";
+    return msg;
+  }
+
+  function endGame() {
+    gameOver = true;
+    guessInput.disabled = true;
+    submitBtn.disabled = true;
+  }
+
+  submitBtn.addEventListener("click", submitGuess);
+  guessInput.addEventListener("keydown", e => {
+    if (e.key === "Enter") submitGuess();
+  });
+})();
+</script>
+
+</body>
+</html>

@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Wordladder – Play</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script data-goatcounter="https://ethereousnatsudragneel.goatcounter.com/count" async src="//gc.zgo.at/count.js"></script>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+<h1>Wordladder</h1>
+
+<p id="instructions">
+  Climb from the start word to the target word by changing one letter at a time.
+  Every step must be a real five-letter word. Take as many steps as you need.
+</p>
+
+<p id="puzzle"></p>
+
+<div id="history" aria-live="polite"></div>
+
+<div id="status" style="margin-top: 1rem;"></div>
+
+<label for="guessInput">Enter your next word:</label><br>
+
+<input
+  id="guessInput"
+  type="text"
+  maxlength="5"
+  aria-label="Enter a 5 letter word"
+>
+
+<button id="submitBtn">Enter</button>
+<button id="newGameBtn">New challenge</button><br>
+
+<p>
+If you enjoy the game and would like to support its development and similar projects, you can do so <a href="https://ko-fi.com/msingh9901">here</a>.
+</p>
+
+<script>
+(() => {
+  // Shortest ladder for each puzzle, in steps (one letter change each).
+  const MIN_STEPS = 3;
+  const MAX_STEPS = 6;
+
+  let words = [];
+  let safeWords = [];
+  let safeSet = new Set();
+  let buckets = new Map();
+  let startWord = "";
+  let targetWord = "";
+  let currentWord = "";
+  let shortestPath = [];
+  let steps = 0;
+  let gameOver = false;
+
+  const guessInput = document.getElementById("guessInput");
+  const submitBtn = document.getElementById("submitBtn");
+  const statusDiv = document.getElementById("status");
+  const historyDiv = document.getElementById("history");
+  const newGameBtn = document.getElementById("newGameBtn");
+  const puzzleP = document.getElementById("puzzle");
+
+  const bannedPatterns = [
+    /cunt/i, /fagot/i, /clit/i, /orgasm/i, /frick/i,
+    /fuck/i, /shit/i, /bitch/i, /whore/i, /slut/i,
+    /nigger/i, /faggot/i, /rape/i, /cock/i,
+    /dick/i, /pussy/i, /asshole/i
+  ];
+
+  fetch("words.txt")
+    .then(res => res.text())
+    .then(text => {
+      words = text.split(/\r?\n/).map(w => w.trim().toLowerCase()).filter(w => w.length === 5);
+      safeWords = [...new Set(words.filter(word =>
+        !bannedPatterns.some(rx => rx.test(word))
+      ))];
+      if (!safeWords.length) safeWords = [...new Set(words)];
+      safeSet = new Set(safeWords);
+      buildGraph();
+      startNewGame();
+    });
+
+  function startNewGame() {
+    const puzzle = pickRandomPuzzle();
+    startWord = puzzle.start;
+    targetWord = puzzle.target;
+    currentWord = startWord;
+    shortestPath = findShortestPath(startWord, targetWord);
+    steps = 0;
+    gameOver = false;
+
+    historyDiv.innerHTML = "";
+    puzzleP.textContent = "Start word: " + startWord + ". Target word: " + targetWord + ".";
+    statusDiv.textContent =
+      "New game started. Current word: " + currentWord + ". Target word: " + targetWord + ".";
+
+    guessInput.disabled = false;
+    submitBtn.disabled = false;
+    newGameBtn.style.display = "none";
+    guessInput.value = "";
+    guessInput.focus();
+  }
+
+  // ---------- Word graph: two words are linked if they differ by exactly one letter ----------
+
+  function bucketKey(word, i) {
+    return word.slice(0, i) + "_" + word.slice(i + 1);
+  }
+
+  function buildGraph() {
+    buckets = new Map();
+    for (const w of safeWords) {
+      for (let i = 0; i < 5; i++) {
+        const key = bucketKey(w, i);
+        if (!buckets.has(key)) buckets.set(key, []);
+        buckets.get(key).push(w);
+      }
+    }
+  }
+
+  function neighbors(word) {
+    const out = [];
+    for (let i = 0; i < 5; i++) {
+      for (const n of buckets.get(bucketKey(word, i)) || []) {
+        if (n !== word) out.push(n);
+      }
+    }
+    return out;
+  }
+
+  // Breadth-first search from one word: distance and previous word for everything reachable.
+  function bfs(from) {
+    const dist = new Map([[from, 0]]);
+    const prev = new Map([[from, null]]);
+    const queue = [from];
+    for (let head = 0; head < queue.length; head++) {
+      const w = queue[head];
+      for (const n of neighbors(w)) {
+        if (!dist.has(n)) {
+          dist.set(n, dist.get(w) + 1);
+          prev.set(n, w);
+          queue.push(n);
+        }
+      }
+    }
+    return { dist, prev };
+  }
+
+  function findShortestPath(from, to) {
+    const { prev } = bfs(from);
+    if (!prev.has(to)) return [];
+    const path = [];
+    for (let w = to; w !== null; w = prev.get(w)) path.push(w);
+    return path.reverse();
+  }
+
+  // Random start and target, always with a ladder between them.
+  function pickRandomPuzzle() {
+    for (let tries = 0; tries < 200; tries++) {
+      const start = safeWords[Math.floor(Math.random() * safeWords.length)];
+      const { dist } = bfs(start);
+      const want = MIN_STEPS + Math.floor(Math.random() * (MAX_STEPS - MIN_STEPS + 1));
+
+      let candidates = [];
+      for (const [w, d] of dist) if (d === want) candidates.push(w);
+      if (!candidates.length) {
+        for (const [w, d] of dist) if (d >= MIN_STEPS && d <= MAX_STEPS) candidates.push(w);
+      }
+
+      if (candidates.length) {
+        return { start, target: candidates[Math.floor(Math.random() * candidates.length)] };
+      }
+    }
+
+    // Fallback for very small word lists: any reachable pair.
+    for (const start of safeWords) {
+      const { dist } = bfs(start);
+      for (const [w, d] of dist) if (d >= 1) return { start, target: w };
+    }
+    return { start: safeWords[0], target: safeWords[0] };
+  }
+
+  function stepsText(n) {
+    return n + (n === 1 ? " step" : " steps");
+  }
+
+  function submitGuess() {
+    if (gameOver) return;
+
+    const guess = guessInput.value.toLowerCase().trim();
+
+    if (guess.length !== 5 || !safeSet.has(guess)) {
+      alert("please enter a valid 5-letter word");
+      return;
+    }
+
+    if (guess === currentWord) {
+      alert("that is already your current word, " + currentWord);
+      return;
+    }
+
+    const diffs = [];
+    for (let i = 0; i < 5; i++) {
+      if (guess[i] !== currentWord[i]) diffs.push(i);
+    }
+
+    if (diffs.length !== 1) {
+      alert("Change exactly one letter of your current word, " + currentWord + ". " +
+        guess + " changes " + diffs.length + " letters.");
+      return;
+    }
+
+    const pos = diffs[0];
+    const fromLetter = currentWord[pos];
+
+    steps++;
+    currentWord = guess;
+
+    if (guess === targetWord) {
+      const summary = winSummary(steps);
+      renderStep(guess, pos, fromLetter, " " + summary);
+      statusDiv.textContent = "Congratulations! " + summary;
+      endGame();
+      return;
+    }
+
+    renderStep(guess, pos, fromLetter, "");
+
+    statusDiv.textContent =
+      "Current word: " + currentWord + ". Target word: " + targetWord + ". Steps taken: " + steps + ".";
+    guessInput.value = "";
+    guessInput.focus();
+  }
+
+  function renderStep(word, pos, fromLetter, extra) {
+    const header = document.createElement("h2");
+    header.id = "attempt" + steps;
+    header.textContent = "Step " + steps + ": " + word;
+
+    const feedback = document.createElement("p");
+    feedback.id = "attempt" + steps + "feedback";
+    feedback.textContent =
+      "Changed letter " + (pos + 1) + " from " + fromLetter + " to " + word[pos] + "." + extra;
+
+    historyDiv.appendChild(header);
+    historyDiv.appendChild(feedback);
+  }
+
+  function winSummary(taken) {
+    let msg = "You reached " + targetWord + " in " + stepsText(taken) + "!";
+    if (shortestPath.length) {
+      const best = shortestPath.length - 1;
+      msg += " The shortest ladder takes " + stepsText(best) + ": " + shortestPath.join(", ") + ".";
+      if (taken === best) msg += " You matched the shortest ladder!";
+    }
+    return msg;
+  }
+
+  function endGame() {
+    gameOver = true;
+    guessInput.disabled = true;
+    submitBtn.disabled = true;
+    newGameBtn.style.display = "inline-block";
+  }
+
+  submitBtn.addEventListener("click", submitGuess);
+  guessInput.addEventListener("keydown", e => {
+    if (e.key === "Enter") submitGuess();
+  });
+  newGameBtn.addEventListener("click", startNewGame);
+})();
+</script>
+
+</body>
+</html>
